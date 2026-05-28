@@ -107,8 +107,16 @@ const hasFaceitTournamentData = (tournament: any): boolean =>
   );
 
 const looksLikeLegacyTestTournament = (tournament: any): boolean => {
-  const text = `${tournament?.id ?? ''} ${tournament?.title ?? ''} ${tournament?.description ?? ''}`.toLowerCase();
-  return text.includes('test') || text.includes('тест') || text.includes('iem atlanta 2026') || text.includes('natus vincere');
+  const text = `${tournament?.id ?? ''} ${tournament?.title ?? ''} ${tournament?.description ?? ''} ${tournament?.source ?? ''}`.toLowerCase();
+  return (
+    text.includes('demo-faceit-cup') ||
+    text.includes('faceit demo cup') ||
+    text.includes('mock') ||
+    text.includes('test') ||
+    text.includes('тест') ||
+    text.includes('iem atlanta 2026') ||
+    text.includes('natus vincere')
+  );
 };
 
 const cleanupLegacyLocalDemoData = () => {
@@ -117,7 +125,7 @@ const cleanupLegacyLocalDemoData = () => {
   try {
     const tournaments = JSON.parse(localStorage.getItem(KEYS.TOURNAMENTS) || '[]');
     if (Array.isArray(tournaments)) {
-      const cleaned = tournaments.filter((tournament: any) => hasFaceitTournamentData(tournament) || !looksLikeLegacyTestTournament(tournament));
+      const cleaned = tournaments.filter((tournament: any) => !looksLikeLegacyTestTournament(tournament));
       localStorage.setItem(KEYS.TOURNAMENTS, JSON.stringify(cleaned));
     }
   } catch {
@@ -139,39 +147,15 @@ const cleanupLegacyLocalDemoData = () => {
 
 export const initializeStorage = () => {
   if (!localStorage.getItem(KEYS.INITIALIZED)) {
-    localStorage.setItem(KEYS.TOURNAMENTS,  JSON.stringify(mockTournaments));
-    localStorage.setItem(KEYS.NEWS,         JSON.stringify(mockNews));
-    localStorage.setItem('miracle_players', JSON.stringify(mockPlayers));
-    localStorage.setItem(KEYS.INITIALIZED,  'true');
-  }
-
-  try {
-    const localPlayers = JSON.parse(localStorage.getItem('miracle_players') || '[]');
-    const localTournaments = JSON.parse(localStorage.getItem(KEYS.TOURNAMENTS) || '[]');
-    if (Array.isArray(mockPlayers) && mockPlayers.length > 0 && Array.isArray(localPlayers) && localPlayers.length === 0) {
-      localStorage.setItem('miracle_players', JSON.stringify(mockPlayers));
-    }
-    if (Array.isArray(mockTournaments) && mockTournaments.length > 0 && Array.isArray(localTournaments) && localTournaments.length === 0) {
-      localStorage.setItem(KEYS.TOURNAMENTS, JSON.stringify(mockTournaments));
-    }
-  } catch {
-    // local demo seed is optional
+    // Production-safe init: do not seed demo tournaments or demo players.
+    // Real data should come from Supabase / FACEIT sync / admin-created records.
+    localStorage.setItem(KEYS.TOURNAMENTS, JSON.stringify([]));
+    localStorage.setItem(KEYS.NEWS, JSON.stringify(mockNews));
+    localStorage.setItem('miracle_players', JSON.stringify([]));
+    localStorage.setItem(KEYS.INITIALIZED, 'true');
   }
 
   cleanupLegacyLocalDemoData();
-
-  try {
-    const localPlayers = JSON.parse(localStorage.getItem('miracle_players') || '[]');
-    const localTournaments = JSON.parse(localStorage.getItem(KEYS.TOURNAMENTS) || '[]');
-    if (Array.isArray(mockPlayers) && mockPlayers.length > 0 && Array.isArray(localPlayers) && localPlayers.length === 0) {
-      localStorage.setItem('miracle_players', JSON.stringify(mockPlayers));
-    }
-    if (Array.isArray(mockTournaments) && mockTournaments.length > 0 && Array.isArray(localTournaments) && localTournaments.length === 0) {
-      localStorage.setItem(KEYS.TOURNAMENTS, JSON.stringify(mockTournaments));
-    }
-  } catch {
-    // local demo seed is optional
-  }
 };
 
 export const clearAllData = () => {
