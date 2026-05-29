@@ -351,14 +351,78 @@ function normalizeStatus(status: unknown) {
   return 'upcoming';
 }
 
-function readScore(match: any) {
-  const score = match?.results?.score ?? match?.results?.scores ?? match?.score ?? {};
-  const score1 = first(score.faction1, score.team1, score[0], match?.results?.score_team1);
-  const score2 = first(score.faction2, score.team2, score[1], match?.results?.score_team2);
-  return {
-    score1: score1 === undefined ? undefined : num(score1),
-    score2: score2 === undefined ? undefined : num(score2),
-  };
+function readScore(...sources: any[]) {
+  const candidates = sources.flatMap((match) => [
+    match?.results?.score,
+    match?.results?.scores,
+    match?.detailed_results?.score,
+    match?.detailed_results?.scores,
+    match?.score,
+    match?.scores,
+    match?.summary?.results?.score,
+    match?.summary?.score,
+    match,
+  ]).filter(Boolean);
+
+  for (const score of candidates) {
+    const score1 = first(
+      score.faction1,
+      score.faction_1,
+      score.team1,
+      score.team_1,
+      score.home,
+      score[0],
+      score.score_team1,
+      score.score1,
+    );
+    const score2 = first(
+      score.faction2,
+      score.faction_2,
+      score.team2,
+      score.team_2,
+      score.away,
+      score[1],
+      score.score_team2,
+      score.score2,
+    );
+
+    if (score1 !== undefined || score2 !== undefined) {
+      return {
+        score1: score1 === undefined ? undefined : num(score1),
+        score2: score2 === undefined ? undefined : num(score2),
+      };
+    }
+  }
+
+  return { score1: undefined, score2: undefined };
+}
+
+function readRoundNumber(value: any, fallback = 1) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const match = String(value ?? '').match(/\d+/);
+  return match ? Number(match[0]) : fallback;
+}
+
+function readBracketStage(...values: any[]) {
+  const text = values.filter(Boolean).map((value) => String(value)).join(' ').toLowerCase();
+  if (/grand|гранд/.test(text)) return 'grand_final';
+  if (/lower|loser|loss|лузер|нижн/.test(text)) return 'lower';
+  if (/swiss|швейцар/.test(text)) return 'swiss';
+  if (/round\s*robin|group|групп|кругов/.test(text)) return 'group';
+  if (/upper|winner|верхн|побед/.test(text)) return 'upper';
+  if (/double|single|elimination|playoff|выбывание|плей/.test(text)) return 'upper';
+  return 'other';
+}
+
+function readBracketLabel(stage: string, round: any, fallbackTitle = '') {
+  const raw = String(first(round, '')).trim();
+  if (raw) return raw;
+  if (stage === 'lower') return 'Lower bracket';
+  if (stage === 'upper') return 'Upper bracket';
+  if (stage === 'grand_final') return 'Grand final';
+  if (stage === 'swiss') return 'Swiss round';
+  if (stage === 'group') return 'Group round';
+  return fallbackTitle || 'Round';
 }
 
 function prizeText(value: any) {
@@ -417,6 +481,30 @@ function readFaction(match: any, faction: 'faction1' | 'faction2') {
       faceitNickname: first(p.nickname, p.name, p.game_player_name),
     })),
   };
+}
+
+
+function readWinnerName(detail: any, summary: any, faction1: any, faction2: any, score1?: number, score2?: number) {
+  const raw = String(first(
+    detail?.results?.winner,
+    detail?.winner,
+    detail?.winning_faction,
+    summary?.results?.winner,
+    summary?.winner,
+    '',
+  ));
+  const normalized = raw.toLowerCase();
+
+  if (normalized) {
+    if ([String(faction1.id).toLowerCase(), String(faction1.name).toLowerCase(), 'faction1', 'team1'].includes(normalized)) return faction1.name;
+    if ([String(faction2.id).toLowerCase(), String(faction2.name).toLowerCase(), 'faction2', 'team2'].includes(normalized)) return faction2.name;
+  }
+
+  if (score1 !== undefined && score2 !== undefined && score1 !== score2) {
+    return score1 > score2 ? faction1.name : faction2.name;
+  }
+
+  return raw || undefined;
 }
 
 function makeTeamFromFaction(faction: any) {
@@ -975,11 +1063,56 @@ async function fetchCompetitionDetail(faceitId: string, preferredType?: string) 
 }
 
 async function fetchCompetitionMatches(faceitId: string, type: string) {
-  const path = type === 'championship'
-    ? `/championships/${faceitId}/matches?offset=0&limit=100`
-    : `/tournaments/${faceitId}/matches?offset=0&limit=100`;
-  const payload = await faceit(path);
-  return getItems(payload);
+  const all: any[] = [];
+  const limit = 100;
+
+  for (let offset = 0; offset < 1000; offset += limit) {
+    const path = type === 'championship'
+      ? `/championships/${faceitId}/matches?offset=${offset}&limit=${limit}`
+      : `/tournaments/${faceitId}/matches?offset=${offset}&limit=${limit}`;
+    const payload = await faceit(path);
+    const items = getItems(payload);
+    all.push(...items);
+    if (items.length < limit) break;
+  }
+
+  return all;
+}
+
+function makeBracketFromMatches(matches: any[], existingBracket: any[] = []) {
+  const existingByMatchId = new Map<string, any>();
+  for (const item of arr(existingBracket)) {
+    const key = String(first(item.faceitMatchId, item.faceit_match_id, item.id, ''));
+    if (key) existingByMatchId.set(key, item);
+  }
+
+  return arr(matches).map((match: any, index: number) => {
+    const key = String(first(match.faceitMatchId, match.faceit_match_id, match.id, `match-${index}`));
+    const existing = existingByMatchId.get(key) ?? {};
+    const winner = first(
+      match.winner,
+      existing.winner,
+      match.status === 'finished' && match.score1 !== match.score2
+        ? (num(match.score1) > num(match.score2) ? match.team1 : match.team2)
+        : undefined,
+    );
+
+    return {
+      ...existing,
+      id: key,
+      faceitMatchId: key,
+      source: match.source ?? existing.source ?? 'faceit',
+      round: match.bracketRound ?? existing.round ?? readRoundNumber(match.round, index + 1),
+      bracketStage: match.bracketStage ?? existing.bracketStage ?? 'other',
+      bracketLabel: match.bracketLabel ?? match.round ?? existing.bracketLabel,
+      team1: match.team1 ?? existing.team1 ?? 'TBD',
+      team2: match.team2 ?? existing.team2 ?? 'TBD',
+      score1: match.score1 ?? existing.score1,
+      score2: match.score2 ?? existing.score2,
+      status: match.status ?? existing.status,
+      winner,
+    };
+  });
 }
 
 async function syncTournament(tournament: any) {
@@ -1040,11 +1173,38 @@ async function syncTournament(tournament: any) {
     const detail = await faceit(`/matches/${matchId}`);
     const faction1 = readFaction(detail, 'faction1');
     const faction2 = readFaction(detail, 'faction2');
-    const { score1, score2 } = readScore(detail);
+    const { score1, score2 } = readScore(detail, summary);
     const status = normalizeStatus(first(detail.status, summary.status));
     const startedAt = first(detail.started_at, detail.scheduled_at, summary.started_at, summary.scheduled_at, tournament.date, new Date().toISOString());
     const date = safeDate(startedAt);
     const time = safeTime(startedAt);
+    const rawRound = first(
+      detail.round,
+      detail.round_label,
+      detail.roundLabel,
+      detail.bracket_round,
+      summary.round,
+      summary.round_label,
+      summary.bracket_round,
+      detail.competition_name,
+      title,
+    );
+    const rawStage = first(
+      detail.bracket_stage,
+      detail.bracketStage,
+      detail.stage,
+      detail.phase,
+      summary.bracket_stage,
+      summary.stage,
+      summary.phase,
+      rawRound,
+      detailPlayoffsFormat,
+      detailGroupStageFormat,
+      tournament.format,
+    );
+    const bracketStage = readBracketStage(rawStage, rawRound, detailPlayoffsFormat, detailGroupStageFormat, tournamentDetail?.type);
+    const bracketRound = readRoundNumber(rawRound, matchSummaries.indexOf(summary) + 1);
+    const bracketLabel = readBracketLabel(bracketStage, rawRound, title);
 
     const row = {
       id: matchId,
@@ -1059,8 +1219,11 @@ async function syncTournament(tournament: any) {
       score2,
       status,
       event: title,
-      round: first(detail.round, summary.round, detail.competition_name, title),
-      winner: detail?.results?.winner,
+      round: bracketLabel,
+      bracketStage,
+      bracketRound,
+      bracketLabel,
+      winner: readWinnerName(detail, summary, faction1, faction2, score1, score2),
     };
     matchesById.set(matchId, { ...matchesById.get(matchId), ...row });
 
@@ -1151,6 +1314,7 @@ async function syncTournament(tournament: any) {
   }
 
   const matches = Array.from(matchesById.values()).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time ?? '').localeCompare(String(b.time ?? '')));
+  const bracket = makeBracketFromMatches(matches, tournament.bracket);
   const anyLive = matches.some((match) => match.status === 'live');
   const anyUpcoming = matches.some((match) => match.status === 'upcoming');
   const status = anyLive ? 'active' : anyUpcoming ? 'upcoming' : finishedCount > 0 ? 'completed' : tournament.status ?? 'upcoming';
@@ -1171,6 +1335,7 @@ async function syncTournament(tournament: any) {
     related_events: mergeRelatedEventsWithSchedule(tournament.related_events ?? tournament.relatedEvents, tournamentDetail),
     status,
     teams: Array.from(teamsById.values()),
+    bracket,
     matches,
     player_ratings: Array.from(playerRatingsById.values()).sort((a, b) => num(b.score) - num(a.score)),
     faceit_tournament_id: faceitTournamentId,

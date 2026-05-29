@@ -1,5 +1,6 @@
 export type TournamentStatus = 'active' | 'completed' | 'upcoming';
 export type TournamentMatchStatus = 'upcoming' | 'live' | 'finished';
+export type TournamentBracketStage = 'upper' | 'lower' | 'grand_final' | 'group' | 'swiss' | 'other';
 
 export interface TeamRosterMember {
   id?: string;
@@ -126,6 +127,11 @@ export interface BracketMatch {
   score1?: number;
   score2?: number;
   winner?: string;
+  status?: TournamentMatchStatus;
+  bracketStage?: TournamentBracketStage;
+  bracketLabel?: string;
+  faceitMatchId?: string;
+  source?: 'faceit' | 'manual';
 }
 
 export interface GroupTableEntry {
@@ -153,6 +159,9 @@ export interface TournamentMatch {
   faceitTournamentId?: string;
   source?: 'faceit' | 'manual';
   winner?: string;
+  bracketStage?: TournamentBracketStage;
+  bracketRound?: number;
+  bracketLabel?: string;
 }
 
 export interface PrizeDistributionItem {

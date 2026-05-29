@@ -17,7 +17,7 @@ import {
   Users,
 } from "lucide-react";
 import { motion } from "framer-motion";
-import { BracketMatch, Team, Tournament, TournamentMatch } from "../types";
+import { BracketMatch, Team, Tournament, TournamentBracketStage, TournamentMatch } from "../types";
 import { formatDate, getTournamentById } from "../utils/storage";
 import { playerProfilePath, teamProfilePath } from "../utils/profileLinks";
 import { isFinishedFaceitMatch } from "../utils/profileData";
@@ -115,6 +115,174 @@ const groupByDate = (matches: TournamentMatch[]) =>
     acc[key] = acc[key] ? [...acc[key], match] : [match];
     return acc;
   }, {});
+
+
+type DisplayBracketMatch = BracketMatch & {
+  status?: TournamentMatch["status"];
+  bracketStage: TournamentBracketStage;
+  bracketLabel?: string;
+};
+
+const normalizeText = (value?: string | number) =>
+  String(value ?? "").trim().toLowerCase();
+
+const getMatchKey = (match: Partial<TournamentMatch | BracketMatch>) =>
+  String((match as TournamentMatch).faceitMatchId || match.id || "");
+
+const sameTeamName = (a?: string, b?: string) =>
+  normalizeText(a).replace(/\s+/g, " ") === normalizeText(b).replace(/\s+/g, " ");
+
+const sameMatchPair = (
+  bracket: Pick<BracketMatch, "team1" | "team2">,
+  match: Pick<TournamentMatch, "team1" | "team2">,
+) =>
+  (sameTeamName(bracket.team1, match.team1) &&
+    sameTeamName(bracket.team2, match.team2)) ||
+  (sameTeamName(bracket.team1, match.team2) &&
+    sameTeamName(bracket.team2, match.team1));
+
+const parseRoundNumber = (value?: string | number, fallback = 1) => {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const text = String(value ?? "");
+  const number = text.match(/\d+/)?.[0];
+  return number ? Number(number) : fallback;
+};
+
+const formatHints = (tournament: Tournament, match?: Partial<TournamentMatch | BracketMatch>) =>
+  [
+    tournament.playoffsFormat,
+    tournament.groupStageFormat,
+    tournament.format,
+    (match as TournamentMatch | undefined)?.bracketStage,
+    (match as TournamentMatch | undefined)?.bracketLabel,
+    (match as TournamentMatch | undefined)?.round,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+const inferBracketStage = (
+  tournament: Tournament,
+  match?: Partial<TournamentMatch | BracketMatch>,
+): TournamentBracketStage => {
+  const explicit = normalizeText((match as TournamentMatch | undefined)?.bracketStage);
+  if (["upper", "lower", "grand_final", "group", "swiss", "other"].includes(explicit)) {
+    return explicit as TournamentBracketStage;
+  }
+
+  const text = formatHints(tournament, match);
+  if (/grand|гранд/.test(text)) return "grand_final";
+  if (/lower|loser|loss|лузер|нижн/.test(text)) return "lower";
+  if (/swiss|швейцар/.test(text)) return "swiss";
+  if (/round\s*robin|кругов|group|групп/.test(text)) return "group";
+  if (/upper|winner|верхн|побед/.test(text)) return "upper";
+  if (/double\s*elimination|double-elimination|после одного поражения|двойн/.test(text)) return "upper";
+  if (/single\s*elimination|single-elimination|выбывание|playoff|плей/.test(text)) return "upper";
+  return "other";
+};
+
+const getStageLabel = (stage: TournamentBracketStage, tournament: Tournament) => {
+  const text = formatHints(tournament);
+  if (stage === "upper") {
+    return /double|после одного поражения|двойн/.test(text)
+      ? "Верхняя сетка"
+      : "Основная сетка";
+  }
+  if (stage === "lower") return "Сетка лузеров";
+  if (stage === "grand_final") return "Гранд-финал";
+  if (stage === "group") return "Группы / Round Robin";
+  if (stage === "swiss") return "Swiss-раунды";
+  return "Матчи сетки";
+};
+
+const getRoundLabel = (match: DisplayBracketMatch) =>
+  match.bracketLabel ||
+  (match.round === 999 ? "Финал" : undefined) ||
+  ({ 1: "Раунд 1", 2: "Раунд 2", 3: "Раунд 3", 4: "Раунд 4", 5: "Раунд 5" }[
+    match.round
+  ] || `Раунд ${match.round}`);
+
+const inferWinner = (match: Partial<TournamentMatch | BracketMatch>) => {
+  const score1 = match.score1;
+  const score2 = match.score2;
+  if (typeof score1 !== "number" || typeof score2 !== "number" || score1 === score2) {
+    return (match as BracketMatch).winner || (match as TournamentMatch).winner;
+  }
+  return score1 > score2 ? match.team1 : match.team2;
+};
+
+const findLiveMatchForBracket = (
+  bracketMatch: BracketMatch,
+  matches: TournamentMatch[],
+) => {
+  const bracketKey = getMatchKey(bracketMatch);
+  return matches.find((match) => {
+    const matchKey = getMatchKey(match);
+    if (bracketKey && matchKey && bracketKey === matchKey) return true;
+    if (!sameMatchPair(bracketMatch, match)) return false;
+    const bracketRound = parseRoundNumber(bracketMatch.round);
+    const matchRound = parseRoundNumber(match.bracketRound ?? match.round, bracketRound);
+    return bracketRound === matchRound || normalizeText(match.round).includes(normalizeText(bracketMatch.round));
+  });
+};
+
+const buildDisplayBracketMatches = (tournament: Tournament): DisplayBracketMatch[] => {
+  const matches = tournament.matches ?? [];
+  const manualBracket = tournament.bracket ?? [];
+  const consumedMatchKeys = new Set<string>();
+
+  const fromManual: DisplayBracketMatch[] = manualBracket.map((item, index) => {
+    const linkedMatch = findLiveMatchForBracket(item, matches);
+    if (linkedMatch) consumedMatchKeys.add(getMatchKey(linkedMatch));
+    const merged = linkedMatch ? { ...item, ...linkedMatch, id: item.id } : item;
+    return {
+      ...item,
+      score1: merged.score1,
+      score2: merged.score2,
+      winner: inferWinner(merged),
+      status: (linkedMatch?.status ?? item.status) as TournamentMatch["status"] | undefined,
+      bracketStage: inferBracketStage(tournament, linkedMatch ?? item),
+      bracketLabel:
+        (linkedMatch?.bracketLabel || linkedMatch?.round || item.bracketLabel) ??
+        `Раунд ${item.round || index + 1}`,
+      round: item.round || parseRoundNumber(linkedMatch?.bracketRound ?? linkedMatch?.round, index + 1),
+      faceitMatchId: linkedMatch?.faceitMatchId || item.faceitMatchId,
+      source: linkedMatch?.source || item.source,
+    };
+  });
+
+  const hasManual = fromManual.length > 0;
+  const fromMatches: DisplayBracketMatch[] = matches
+    .filter((match) => {
+      const key = getMatchKey(match);
+      if (key && consumedMatchKeys.has(key)) return false;
+      if (!hasManual) return true;
+      return !manualBracket.some((bracket) => sameMatchPair(bracket, match));
+    })
+    .map((match, index) => {
+      const stage = inferBracketStage(tournament, match);
+      const round = match.bracketRound ?? parseRoundNumber(match.round, index + 1);
+      return {
+        id: match.faceitMatchId || match.id,
+        faceitMatchId: match.faceitMatchId,
+        source: match.source,
+        round,
+        team1: match.team1,
+        team2: match.team2,
+        score1: match.score1,
+        score2: match.score2,
+        winner: inferWinner(match),
+        status: match.status,
+        bracketStage: stage,
+        bracketLabel: match.bracketLabel || match.round || getStageLabel(stage, tournament),
+      };
+    });
+
+  return [...fromManual, ...fromMatches].filter((match) => match.team1 || match.team2);
+};
+
+const sortBracketMatches = (a: DisplayBracketMatch, b: DisplayBracketMatch) =>
+  a.round - b.round || String(a.bracketLabel ?? "").localeCompare(String(b.bracketLabel ?? ""));
 
 const canOpenTeamProfile = (
   teamName: string | undefined,
@@ -286,17 +454,40 @@ const PublicMatchCard: React.FC<{
   );
 };
 
-const BracketCard: React.FC<{ match: BracketMatch; teams: Team[] }> = ({
+const BracketCard: React.FC<{ match: DisplayBracketMatch; teams: Team[] }> = ({
   match,
   teams,
 }) => {
   const team1 = teams.find((team) => team.name === match.team1);
   const team2 = teams.find((team) => team.name === match.team2);
-  const winner1 = match.winner === match.team1;
-  const winner2 = match.winner === match.team2;
+  const winner = inferWinner(match);
+  const winner1 = winner === match.team1;
+  const winner2 = winner === match.team2;
 
   return (
-    <div className="min-w-[180px] rounded-lg bg-[#2b3744] border border-white/10 p-2 shadow-lg">
+    <div className="min-w-[210px] rounded-lg bg-[#2b3744] border border-white/10 p-2 shadow-lg">
+      <div className="flex items-center justify-between gap-2 mb-2 px-1">
+        <span className="text-white/35 text-[10px] font-black uppercase truncate">
+          {match.bracketLabel || getRoundLabel(match)}
+        </span>
+        {match.status && (
+          <span
+            className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+              match.status === "live"
+                ? "bg-red-600 text-white"
+                : match.status === "finished"
+                  ? "bg-green-700 text-white"
+                  : "bg-white/10 text-white/50"
+            }`}
+          >
+            {match.status === "live"
+              ? "Live"
+              : match.status === "finished"
+                ? "Done"
+                : "Soon"}
+          </span>
+        )}
+      </div>
       <MatchTeam
         name={match.team1}
         score={match.score1}
@@ -317,43 +508,78 @@ const BracketCard: React.FC<{ match: BracketMatch; teams: Team[] }> = ({
 };
 
 const BracketView: React.FC<{ tournament: Tournament }> = ({ tournament }) => {
-  const rounds = [
-    ...new Set((tournament.bracket ?? []).map((match) => match.round)),
-  ].sort((a, b) => a - b);
+  const bracketMatches = buildDisplayBracketMatches(tournament);
 
-  if (rounds.length === 0) {
+  if (bracketMatches.length === 0) {
     return <EmptyBlock text="Турнирная сетка пока не добавлена." />;
   }
 
-  const roundName = (round: number) =>
-    ({ 1: "0:0", 2: "1:0", 3: "2:0", 4: "3:0", 5: "Финал" })[round] ||
-    `Раунд ${round}`;
+  const stageOrder: TournamentBracketStage[] = [
+    "upper",
+    "lower",
+    "grand_final",
+    "group",
+    "swiss",
+    "other",
+  ];
+
+  const stages = stageOrder
+    .map((stage) => ({
+      stage,
+      matches: bracketMatches
+        .filter((match) => match.bracketStage === stage)
+        .sort(sortBracketMatches),
+    }))
+    .filter((section) => section.matches.length > 0);
 
   return (
-    <div className="overflow-x-auto pb-2">
-      <div className="flex min-w-max gap-5">
-        {rounds.map((round) => {
-          const matches = (tournament.bracket ?? []).filter(
-            (match) => match.round === round,
-          );
-          return (
-            <div key={round} className="min-w-[210px]">
-              <div className="text-white/45 text-sm font-black mb-3">
-                {roundName(round)}
-              </div>
-              <div className="space-y-4">
-                {matches.map((match) => (
-                  <BracketCard
-                    key={match.id}
-                    match={match}
-                    teams={tournament.teams ?? []}
-                  />
-                ))}
+    <div className="space-y-7">
+      {stages.map(({ stage, matches }) => {
+        const rounds = [...new Set(matches.map((match) => match.round))].sort(
+          (a, b) => a - b,
+        );
+
+        return (
+          <div key={stage}>
+            <div className="flex items-center gap-2 mb-3">
+              <h3 className="text-white/80 text-sm font-black uppercase tracking-wider">
+                {getStageLabel(stage, tournament)}
+              </h3>
+              <span className="text-white/30 text-xs font-bold">
+                {matches.length} матч(ей)
+              </span>
+              <span className="h-px flex-1 bg-white/10" />
+            </div>
+
+            <div className="overflow-x-auto pb-2">
+              <div className="flex min-w-max gap-5">
+                {rounds.map((round) => {
+                  const roundMatches = matches.filter(
+                    (match) => match.round === round,
+                  );
+                  const label = getRoundLabel(roundMatches[0]);
+                  return (
+                    <div key={`${stage}-${round}`} className="min-w-[230px]">
+                      <div className="text-white/45 text-sm font-black mb-3">
+                        {label}
+                      </div>
+                      <div className="space-y-4">
+                        {roundMatches.map((match) => (
+                          <BracketCard
+                            key={`${match.bracketStage}-${match.id}`}
+                            match={match}
+                            teams={tournament.teams ?? []}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
-          );
-        })}
-      </div>
+          </div>
+        );
+      })}
     </div>
   );
 };
@@ -562,7 +788,7 @@ const MatchesTab: React.FC<{
 }> = ({ tournament, matches, teams, fallbackBracket }) => {
   const activeMatches = matches.filter((match) => match.status === "live");
   const upcomingMatches = matches.filter(
-    (match) => match.status !== "finished",
+    (match) => match.status === "upcoming",
   );
   const grouped = groupByDate(upcomingMatches);
   const dates = Object.keys(grouped).sort();
@@ -803,22 +1029,50 @@ const TournamentDetail: React.FC = () => {
   const [activeTab, setActiveTab] = useState<DetailTab>("overview");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
 
   useEffect(() => {
-    const loadTournament = async () => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    const loadTournament = async (silent = false) => {
       if (!id) {
-        setLoading(false);
+        if (!silent) setLoading(false);
         return;
       }
-      setLoading(true);
-      setError(null);
+
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+
       const item = await getTournamentById(id);
-      if (item) setTournament(item);
-      else setError("Турнир не найден");
-      setLoading(false);
+      if (cancelled) return;
+
+      if (item) {
+        setTournament(item);
+        setLastUpdatedAt(new Date().toISOString());
+        setError(null);
+      } else if (!silent) {
+        setError("Турнир не найден");
+      }
+
+      if (!silent) setLoading(false);
     };
 
-    loadTournament();
+    loadTournament(false);
+
+    // Live scores are updated by Supabase/Edge Function in the DB.
+    // The public page polls the tournament row so the bracket and Matches tab
+    // use the same fresh score source without a manual refresh.
+    timer = setInterval(() => {
+      if (document.visibilityState === "visible") loadTournament(true);
+    }, 15000);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearInterval(timer);
+    };
   }, [id]);
 
   const tabs = useMemo(
@@ -860,12 +1114,20 @@ const TournamentDetail: React.FC = () => {
   return (
     <div className="min-h-screen bg-[#151b20] pt-24 lg:pt-28 pb-12">
       <div className="site-shell">
-        <Link
-          to="/tournaments"
-          className="inline-flex items-center gap-2 text-white/45 hover:text-white transition-colors mb-4 text-sm font-semibold"
-        >
-          <ArrowLeft size={17} /> Все турниры
-        </Link>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
+          <Link
+            to="/tournaments"
+            className="inline-flex items-center gap-2 text-white/45 hover:text-white transition-colors text-sm font-semibold"
+          >
+            <ArrowLeft size={17} /> Все турниры
+          </Link>
+          {lastUpdatedAt && (
+            <div className="inline-flex items-center gap-2 text-white/35 text-xs font-semibold">
+              <Radio size={13} className="text-red-400" />
+              Live sync: {new Date(lastUpdatedAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+            </div>
+          )}
+        </div>
 
         <div className="overflow-hidden rounded-xl border border-white/10 bg-[#202a34] shadow-2xl shadow-black/30">
           <div className="relative h-44 md:h-56 bg-black overflow-hidden">
